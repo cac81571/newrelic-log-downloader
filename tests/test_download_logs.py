@@ -33,7 +33,49 @@ def fake_api(logs, calls):
     return fetch
 
 
+def fake_count(logs, calls, n_buckets=100):
+    """TIMESERIES の模擬。区間の開始は秒単位に丸める。"""
+    def count(a, b):
+        calls.append((a, b))
+        edges = [a + (b - a) * i // n_buckets for i in range(n_buckets + 1)]
+        return [(s // 1000 * 1000, e // 1000 * 1000, sum(s <= r["timestamp"] < e for r in logs))
+                for s, e in zip(edges, edges[1:])]
+    return count
+
+
 class DownloadTest(unittest.TestCase):
+    def test_timeseries_reduces_calls(self):
+        span = 3600_000
+        logs = make_logs(50_000, span)
+        calls, counts = [], []
+        rows = dl.download_logs(fake_api(logs, calls), BASE, BASE + span, log=lambda *_: None,
+                                count=fake_count(logs, counts))
+        self.assertEqual(len(rows), 50_000)
+        self.assertEqual(len(counts), 1)
+        self.assertLessEqual(len(calls), 13)
+
+    def test_timeseries_covers_whole_range(self):
+        span = 3600_000
+        logs = make_logs(20_000, 600_000)  # 先頭 10 分に集中
+        logs += [{"timestamp": BASE + span - 1, "message": "last"}]
+        start = BASE + 0
+        counts = []
+        windows = dl.plan_windows(fake_count(logs, counts, n_buckets=6), start, BASE + span)
+        self.assertEqual(windows[0][0], start)
+        self.assertEqual(windows[-1][1], BASE + span)
+        for (_, e), (s, _) in zip(windows, windows[1:]):
+            self.assertEqual(e, s)
+        self.assertGreater(len(counts), 1)
+        rows = dl.download_logs(fake_api(logs, []), start, BASE + span, log=lambda *_: None,
+                                count=fake_count(logs, [], n_buckets=6))
+        self.assertEqual(len(rows), len(logs))
+
+    def test_empty_count_falls_back(self):
+        logs = make_logs(6000, 60_000)
+        rows = dl.download_logs(fake_api(logs, []), BASE, BASE + 60_000, log=lambda *_: None,
+                                count=lambda a, b: [])
+        self.assertEqual(len(rows), 6000)
+
     def test_paging_over_5000_rows(self):
         logs = make_logs(12345, 3600_000)
         calls = []
@@ -142,6 +184,16 @@ class FetchTest(unittest.TestCase):
             dl.make_fetcher("k", 1, dl.ENDPOINTS["us"], "level = 'ERROR'")(100, 200)
         sent = json.loads(m.call_args[0][0].data)
         self.assertEqual(sent["variables"]["nrql"], "SELECT * FROM Log WHERE level = 'ERROR' SINCE 100 UNTIL 200 LIMIT 5000")
+
+    def test_count_uses_timeseries(self):
+        result = [{"beginTimeSeconds": 100, "endTimeSeconds": 160, "count": 42}]
+        resp = _Resp(json.dumps({"data": {"actor": {"account": {"nrql": {"results": result}}}}}).encode())
+        with mock.patch.object(dl.request, "urlopen", return_value=resp) as m:
+            buckets = dl.make_fetcher("k", 1, dl.ENDPOINTS["us"], "level = 'ERROR'").count(100_000, 160_000)
+        sent = json.loads(m.call_args[0][0].data)
+        self.assertEqual(sent["variables"]["nrql"],
+                         "SELECT count(*) AS 'count' FROM Log WHERE level = 'ERROR' SINCE 100000 UNTIL 160000 TIMESERIES MAX")
+        self.assertEqual(buckets, [(100_000, 160_000, 42)])
 
     def test_nrql_is_logged_without_api_key(self):
         resp = _Resp(json.dumps({"data": {"actor": {"account": {"nrql": {"results": []}}}}}).encode())

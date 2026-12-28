@@ -14,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 from urllib import error, request
 
 LIMIT = 5000  # NRQL の 1 回あたりの最大件数
+TARGET = 4500  # 分割時の 1 回あたりの目安件数（取得中の増加に備えて余裕を持たせる）
+MIN_COUNT_SPAN = 10_000  # これより短い時間帯（ミリ秒）では TIMESERIES で件数を調べない
 JST = timezone(timedelta(hours=9))
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 ENDPOINTS = {
@@ -61,9 +63,21 @@ def format_jst(ms):
 def make_fetcher(api_key, account_id, endpoint, where="", retries=5, sleep=time.sleep, log=None):
     """NRQL を実行して results を返す関数を作る。429/5xx/通信エラーは待って再試行する。"""
 
+    where_part = f"WHERE {where} " if where.strip() else ""
+
     def fetch(start_ms, end_ms):
-        where_part = f"WHERE {where} " if where.strip() else ""
-        nrql = f"SELECT * FROM Log {where_part}SINCE {start_ms} UNTIL {end_ms} LIMIT {LIMIT}"
+        return query(f"SELECT * FROM Log {where_part}SINCE {start_ms} UNTIL {end_ms} LIMIT {LIMIT}")
+
+    def count(start_ms, end_ms):
+        """時間帯ごとの件数を [(開始ms, 終了ms, 件数), ...] で返す。"""
+        results = query(f"SELECT count(*) AS 'count' FROM Log {where_part}SINCE {start_ms} UNTIL {end_ms} TIMESERIES MAX")
+        try:
+            return [(int(r["beginTimeSeconds"] * 1000), int(r["endTimeSeconds"] * 1000), int(r["count"] or 0))
+                    for r in results]
+        except (KeyError, TypeError, ValueError):
+            return []  # 想定外の形式なら分割の計画を立てず、通常の取得に任せる
+
+    def query(nrql):
         if log:
             log(f"    NRQL: {nrql}")
         body = json.dumps({"query": GQL, "variables": {"accountId": account_id, "nrql": nrql}}).encode()
@@ -100,19 +114,87 @@ def make_fetcher(api_key, account_id, endpoint, where="", retries=5, sleep=time.
             raise DownloadError("応答の形式が想定と異なります: " + json.dumps(data, ensure_ascii=False)[:500])
         return results or []
 
+    fetch.count = count
     return fetch
 
 
 # ---------------------------------------------------------------- ページング（時間帯の分割）
-def download_logs(fetch, start_ms, end_ms, log=print):
+def normalize_buckets(buckets, start_ms, end_ms):
+    """件数の区間を [start_ms, end_ms) 全体を隙間なく覆う形にそろえる。"""
+    merged = {}
+    for a, _, n in buckets:
+        a = min(max(a, start_ms), end_ms - 1)
+        merged[a] = merged.get(a, 0) + n
+    starts = sorted(merged)
+    if not starts:
+        return []
+    ends = starts[1:] + [end_ms]
+    result = [(a, b, merged[a]) for a, b in zip(starts, ends)]
+    result[0] = (start_ms, result[0][1], result[0][2])
+    return result
+
+
+def plan_windows(count, start_ms, end_ms):
+    """件数の分布から、1 回あたり TARGET 件程度になる取得範囲のリストを作る。
+
+    範囲は [start_ms, end_ms) 全体を隙間なく覆う。
+    """
+    buckets = normalize_buckets(count(start_ms, end_ms), start_ms, end_ms)
+    if not buckets:
+        return [(start_ms, end_ms)]
+
+    windows = []
+    cur_start, cur_end, cur_n = start_ms, start_ms, 0
+    for a, b, n in buckets:
+        if n > TARGET:
+            if cur_end > cur_start:
+                windows.append((cur_start, cur_end))
+            if MIN_COUNT_SPAN <= b - a < end_ms - start_ms:
+                windows.extend(plan_windows(count, a, b))
+            else:
+                parts = min(b - a, -(-n // TARGET))
+                edges = [a + (b - a) * i // parts for i in range(parts + 1)]
+                windows.extend(zip(edges, edges[1:]))
+            cur_start, cur_end, cur_n = b, b, 0
+            continue
+        if cur_n + n > TARGET:
+            windows.append((cur_start, cur_end))
+            cur_start, cur_n = a, 0
+        cur_end = b
+        cur_n += n
+    if cur_end > cur_start:
+        windows.append((cur_start, cur_end))
+    return windows
+
+
+def download_logs(fetch, start_ms, end_ms, log=print, count=None):
     """[start_ms, end_ms) のログを全件取得する。
 
+    count があれば先に時間帯ごとの件数を調べ、取得範囲を分割する。
     5,000 件返ってきた時間帯は上限で切られた可能性があるので、半分に分けて取り直す。
     SINCE は境界を含み UNTIL は含まないため、分割しても重複も抜けも起きない。
     """
     rows = []
-    stack = [(start_ms, end_ms)]  # 後ろから取り出すので、新しい側から処理される
     calls = 0
+    windows = [(start_ms, end_ms)]
+    if count and end_ms - start_ms >= MIN_COUNT_SPAN:
+        def logged_count(a, b):
+            nonlocal calls
+            calls += 1
+            n = calls
+            log(f"  [API {n}] {format_jst(a)} ～ {format_jst(b)} の件数を確認中...")
+            began = time.monotonic()
+            buckets = count(a, b)
+            elapsed = time.monotonic() - began
+            if buckets:
+                log(f"  [API {n}] {sum(c for _, _, c in buckets)} 件（{elapsed:.1f} 秒）")
+            else:
+                log(f"  [API {n}] 件数を取得できませんでした（{elapsed:.1f} 秒）")
+            return buckets
+
+        windows = plan_windows(logged_count, start_ms, end_ms)
+        log(f"  {len(windows)} 回に分けて取得します")
+    stack = windows[::-1]  # 後ろから取り出すので、古い側から処理される
     while stack:
         a, b = stack.pop()
         calls += 1
@@ -265,7 +347,7 @@ def main(argv=None):
         print(f"取得期間: {format_jst(start_ms)} ～ {format_jst(end_ms)} (JST) / リージョン: {args.region}")
         log(f"API: {endpoint} / アカウント ID: {account_id}")
         fetch = make_fetcher(api_key, account_id, endpoint, args.where, log=log)
-        rows = download_logs(fetch, start_ms, end_ms, log=log)
+        rows = download_logs(fetch, start_ms, end_ms, log=log, count=fetch.count)
         log(f"{args.output} に書き込み中...")
 
         if args.columns and rows:
