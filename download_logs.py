@@ -168,6 +168,9 @@ def write_jsonl(rows, path):
 
 
 # ---------------------------------------------------------------- コマンドライン
+DEFAULT_CONFIG = "config.json"
+
+
 def load_config(path):
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
@@ -183,7 +186,7 @@ def parse_args(argv):
         description="New Relic のログを 5,000 件の上限を超えて取得し CSV に保存します。",
         epilog="API キーは環境変数 NEW_RELIC_API_KEY に設定してください。コマンドラインの指定は設定ファイルより優先されます。",
     )
-    p.add_argument("--config", help="設定ファイル（JSON）のパス")
+    p.add_argument("--config", help=f"設定ファイル（JSON）のパス（省略時は {DEFAULT_CONFIG} があれば読み込む）")
     p.add_argument("--account-id", type=int, help="New Relic のアカウント ID")
     p.add_argument("--start", help="開始日時（含む）。例: '2026-12-25 09:00:00'（JST）")
     p.add_argument("--end", help="終了日時（含まない）。例: '2026-12-25 10:00:00'（JST）")
@@ -193,7 +196,10 @@ def parse_args(argv):
     p.add_argument("--format", choices=["csv", "jsonl"], help="出力形式（既定: csv）")
     args = p.parse_args(argv)
 
-    cfg = load_config(args.config) if args.config else {}
+    config_path = args.config
+    if config_path is None and os.path.isfile(DEFAULT_CONFIG):
+        config_path = DEFAULT_CONFIG
+    cfg = load_config(config_path) if config_path else {}
     for name in ("account_id", "start", "end", "where", "region", "output", "format"):
         if getattr(args, name) is None:
             setattr(args, name, cfg.get(name))

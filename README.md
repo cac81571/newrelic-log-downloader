@@ -59,21 +59,29 @@ python download_logs.py --account-id 1234567 --start "2026-12-25 09:00:00" --end
 }
 ```
 
+実行するフォルダに `config.json` があれば、自動で読み込みます。
+
 ```powershell
-python download_logs.py --config config.json
+python download_logs.py
+```
+
+別の名前の設定ファイルを使う場合は、`--config` で指定します。
+
+```powershell
+python download_logs.py --config other.json
 ```
 
 コマンドラインで指定した項目は、設定ファイルの値より優先されます。
 
 ```powershell
-python download_logs.py --config config.json --end "2026-12-25 11:00:00"
+python download_logs.py --end "2026-12-25 11:00:00"
 ```
 
 ### オプション
 
 | オプション | 説明 |
 | --- | --- |
-| `--config` | 設定ファイル（JSON）のパス |
+| `--config` | 設定ファイル（JSON）のパス（省略時は `config.json` があれば読み込む） |
 | `--account-id` | New Relic のアカウント ID（必須） |
 | `--start` | 開始日時。**この時刻を含みます**（必須） |
 | `--end` | 終了日時。**この時刻は含みません**（必須） |

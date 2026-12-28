@@ -118,5 +118,40 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(sent["variables"]["nrql"], "SELECT * FROM Log WHERE level = 'ERROR' SINCE 100 UNTIL 200 LIMIT 5000")
 
 
+class ConfigTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp.name)
+
+    def write_config(self, name, account_id):
+        with open(name, "w", encoding="utf-8") as f:
+            json.dump({"account_id": account_id, "start": "2026-12-25 09:00:00",
+                       "end": "2026-12-25 10:00:00"}, f)
+
+    def test_default_config_is_loaded(self):
+        self.write_config("config.json", 111)
+        args = dl.parse_args([])
+        self.assertEqual(args.account_id, 111)
+
+    def test_cli_overrides_default_config(self):
+        self.write_config("config.json", 111)
+        args = dl.parse_args(["--account-id", "222"])
+        self.assertEqual(args.account_id, 222)
+        self.assertEqual(args.start, "2026-12-25 09:00:00")
+
+    def test_explicit_config_replaces_default(self):
+        self.write_config("config.json", 111)
+        self.write_config("other.json", 333)
+        args = dl.parse_args(["--config", "other.json"])
+        self.assertEqual(args.account_id, 333)
+
+    def test_missing_default_config_is_optional(self):
+        args = dl.parse_args(["--account-id", "444", "--start", "2026-12-25 09:00:00",
+                              "--end", "2026-12-25 10:00:00"])
+        self.assertEqual(args.account_id, 444)
+
+
 if __name__ == "__main__":
     unittest.main()
