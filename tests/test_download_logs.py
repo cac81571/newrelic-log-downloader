@@ -42,6 +42,13 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(sorted(r["message"] for r in rows), sorted(r["message"] for r in logs))
         self.assertGreater(len(calls), 1)
 
+    def test_each_api_call_is_logged(self):
+        logs = make_logs(6000, 60_000)
+        calls, messages = [], []
+        dl.download_logs(fake_api(logs, calls), BASE, BASE + 60_000, log=messages.append)
+        self.assertEqual(sum("を取得中" in m for m in messages), len(calls))
+        self.assertTrue(any("時間帯を分割します" in m for m in messages))
+
     def test_identical_logs_are_kept(self):
         logs = make_logs(6000, 1000, identical=True)
         rows = dl.download_logs(fake_api(logs, []), BASE, BASE + 1000, log=lambda *_: None)
@@ -78,6 +85,25 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(table[1][0], "2026-12-25 09:00:00.000")
         self.assertEqual(table[2][4], "x")
         self.assertEqual(table[1][2], "")
+
+
+    def test_csv_selected_columns(self):
+        rows = [{"timestamp": BASE, "level": "INFO", "message": "a", "extra": "x"}]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.csv")
+            dl.write_csv(rows, path, ["message", "timestamp_jst", "missing"])
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                table = list(csv_reader(f))
+        self.assertEqual(table, [["message", "timestamp_jst", "missing"],
+                                 ["a", "2026-12-25 09:00:00.000", ""]])
+
+    def test_jsonl_selected_columns(self):
+        rows = [{"timestamp": BASE, "level": "INFO", "message": "a"}]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.jsonl")
+            dl.write_jsonl(rows, path, ["message", "missing"])
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.loads(f.read()), {"message": "a", "missing": None})
 
 
 def csv_reader(f):
@@ -117,6 +143,15 @@ class FetchTest(unittest.TestCase):
         sent = json.loads(m.call_args[0][0].data)
         self.assertEqual(sent["variables"]["nrql"], "SELECT * FROM Log WHERE level = 'ERROR' SINCE 100 UNTIL 200 LIMIT 5000")
 
+    def test_nrql_is_logged_without_api_key(self):
+        resp = _Resp(json.dumps({"data": {"actor": {"account": {"nrql": {"results": []}}}}}).encode())
+        messages = []
+        with mock.patch.object(dl.request, "urlopen", return_value=resp):
+            dl.make_fetcher("secret-key", 1, dl.ENDPOINTS["us"], log=messages.append)(100, 200)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("SINCE 100 UNTIL 200", messages[0])
+        self.assertNotIn("secret-key", messages[0])
+
 
 class ConfigTest(unittest.TestCase):
     def setUp(self):
@@ -125,10 +160,26 @@ class ConfigTest(unittest.TestCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(tmp.name)
 
-    def write_config(self, name, account_id):
+    def write_config(self, name, account_id, **extra):
         with open(name, "w", encoding="utf-8") as f:
             json.dump({"account_id": account_id, "start": "2026-12-25 09:00:00",
-                       "end": "2026-12-25 10:00:00"}, f)
+                       "end": "2026-12-25 10:00:00", **extra}, f)
+
+    def test_columns_from_config_and_cli(self):
+        self.write_config("config.json", 111, columns=["level", "message"])
+        self.assertEqual(dl.parse_args([]).columns, ["level", "message"])
+        self.assertEqual(dl.parse_args(["--columns", "timestamp_jst, message"]).columns,
+                         ["timestamp_jst", "message"])
+
+    def test_columns_default_to_all(self):
+        self.write_config("config.json", 111)
+        self.assertIsNone(dl.parse_args([]).columns)
+
+    def test_invalid_columns_raise(self):
+        for bad in ("message", [], [1], [""]):
+            self.write_config("config.json", 111, columns=bad)
+            with self.assertRaises(dl.DownloadError):
+                dl.parse_args([])
 
     def test_default_config_is_loaded(self):
         self.write_config("config.json", 111)

@@ -58,12 +58,14 @@ def format_jst(ms):
 
 
 # ---------------------------------------------------------------- API 呼び出し
-def make_fetcher(api_key, account_id, endpoint, where="", retries=5, sleep=time.sleep):
+def make_fetcher(api_key, account_id, endpoint, where="", retries=5, sleep=time.sleep, log=None):
     """NRQL を実行して results を返す関数を作る。429/5xx/通信エラーは待って再試行する。"""
 
     def fetch(start_ms, end_ms):
         where_part = f"WHERE {where} " if where.strip() else ""
         nrql = f"SELECT * FROM Log {where_part}SINCE {start_ms} UNTIL {end_ms} LIMIT {LIMIT}"
+        if log:
+            log(f"    NRQL: {nrql}")
         body = json.dumps({"query": GQL, "variables": {"accountId": account_id, "nrql": nrql}}).encode()
         req = request.Request(
             endpoint, data=body, method="POST",
@@ -113,17 +115,21 @@ def download_logs(fetch, start_ms, end_ms, log=print):
     calls = 0
     while stack:
         a, b = stack.pop()
-        batch = fetch(a, b)
         calls += 1
+        log(f"  [API {calls}] {format_jst(a)} ～ {format_jst(b)} を取得中...")
+        began = time.monotonic()
+        batch = fetch(a, b)
+        elapsed = time.monotonic() - began
         if len(batch) < LIMIT:
             rows.extend(batch)
-            log(f"  {format_jst(a)} ～ {format_jst(b)}: {len(batch)} 件（累計 {len(rows)} 件）")
+            log(f"  [API {calls}] {len(batch)} 件（{elapsed:.1f} 秒、累計 {len(rows)} 件）")
             continue
         if b - a <= 1:
             raise DownloadError(
                 f"{format_jst(a)} の 1 ミリ秒に {LIMIT} 件以上のログがあるため、全件取得できません。"
                 " --where で条件を絞ってください。"
             )
+        log(f"  [API {calls}] {len(batch)} 件（{elapsed:.1f} 秒）: 上限に達したため時間帯を分割します")
         mid = (a + b) // 2
         stack.append((mid, b))
         stack.append((a, mid))
@@ -138,10 +144,12 @@ def cell(value):
     return value
 
 
-def prepare_rows(rows):
+def prepare_rows(rows, columns=None):
     rows = sorted(rows, key=lambda r: int(r["timestamp"]))
     for r in rows:
         r["timestamp_jst"] = format_jst(int(r["timestamp"]))
+    if columns:
+        return rows, list(columns)
     fields = ["timestamp_jst", "timestamp", "level", "message"]
     for r in rows:
         for k in r:
@@ -150,20 +158,23 @@ def prepare_rows(rows):
     return rows, fields
 
 
-def write_csv(rows, path):
-    rows, fields = prepare_rows(rows)
+def write_csv(rows, path, columns=None):
+    rows, fields = prepare_rows(rows, columns)
     with open(path, "w", newline="", encoding="utf-8-sig") as f:  # BOM 付き UTF-8（Excel 用）
         w = csv.DictWriter(f, fieldnames=fields, restval="")
         w.writeheader()
         for r in rows:
-            w.writerow({k: cell(v) for k, v in r.items()})
+            w.writerow({k: cell(r[k]) for k in fields if k in r})
 
 
-def write_jsonl(rows, path):
-    rows, _ = prepare_rows(rows)
+def write_jsonl(rows, path, columns=None):
+    rows, fields = prepare_rows(rows, columns)
     with open(path, "w", encoding="utf-8") as f:
         for r in rows:
-            ordered = {"timestamp_jst": r["timestamp_jst"], **r}
+            if columns:
+                ordered = {k: r.get(k) for k in fields}
+            else:
+                ordered = {"timestamp_jst": r["timestamp_jst"], **r}
             f.write(json.dumps(ordered, ensure_ascii=False) + "\n")
 
 
@@ -174,7 +185,7 @@ DEFAULT_CONFIG = "config.json"
 def load_config(path):
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
-    allowed = {"account_id", "start", "end", "where", "region", "output", "format"}
+    allowed = {"account_id", "start", "end", "where", "region", "output", "format", "columns"}
     unknown = set(cfg) - allowed
     if unknown:
         raise DownloadError(f"設定ファイルに不明な項目があります: {', '.join(sorted(unknown))}")
@@ -194,6 +205,7 @@ def parse_args(argv):
     p.add_argument("--region", choices=sorted(ENDPOINTS), help="リージョン（既定: us）")
     p.add_argument("--output", help="出力ファイル（既定: newrelic_logs.csv）")
     p.add_argument("--format", choices=["csv", "jsonl"], help="出力形式（既定: csv）")
+    p.add_argument("--columns", help="出力する列をカンマ区切りで指定。例: timestamp_jst,level,message（既定: すべての列）")
     args = p.parse_args(argv)
 
     config_path = args.config
@@ -207,12 +219,25 @@ def parse_args(argv):
     args.output = args.output or "newrelic_logs.csv"
     args.format = args.format or "csv"
     args.where = args.where or ""
+    if args.columns is not None:
+        args.columns = [c.strip() for c in args.columns.split(",")]
+    else:
+        args.columns = cfg.get("columns")
+    if args.columns is not None:
+        cols = args.columns
+        if not isinstance(cols, list) or not cols or not all(isinstance(c, str) and c.strip() for c in cols):
+            raise DownloadError('columns は列名のリストで指定してください。例: ["timestamp_jst", "level", "message"]')
+        args.columns = list(dict.fromkeys(c.strip() for c in cols))
 
     missing = [n for n in ("account_id", "start", "end") if getattr(args, n) is None]
     if missing:
         p.error("次の指定が必要です: " + ", ".join("--" + n.replace("_", "-") for n in missing))
     args.account_id = int(args.account_id)
     return args
+
+
+def log(message):
+    print(message, flush=True)
 
 
 def main(argv=None):
@@ -225,14 +250,22 @@ def main(argv=None):
         if start_ms >= end_ms:
             raise DownloadError("開始日時は終了日時より前にしてください。")
 
+        endpoint = ENDPOINTS[args.region]
         print(f"取得期間: {format_jst(start_ms)} ～ {format_jst(end_ms)} (JST) / リージョン: {args.region}")
-        fetch = make_fetcher(api_key, args.account_id, ENDPOINTS[args.region], args.where)
-        rows = download_logs(fetch, start_ms, end_ms)
+        log(f"API: {endpoint} / アカウント ID: {args.account_id}")
+        fetch = make_fetcher(api_key, args.account_id, endpoint, args.where, log=log)
+        rows = download_logs(fetch, start_ms, end_ms, log=log)
+        log(f"{args.output} に書き込み中...")
+
+        if args.columns and rows:
+            absent = [c for c in args.columns if c != "timestamp_jst" and not any(c in r for r in rows)]
+            if absent:
+                print(f"警告: ログに存在しない列があります: {', '.join(absent)}", file=sys.stderr)
 
         if args.format == "jsonl":
-            write_jsonl(rows, args.output)
+            write_jsonl(rows, args.output, args.columns)
         else:
-            write_csv(rows, args.output)
+            write_csv(rows, args.output, args.columns)
         print(f"完了: {len(rows)} 件を {args.output} に保存しました。")
         return 0
     except DownloadError as e:
