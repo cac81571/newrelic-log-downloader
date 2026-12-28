@@ -1,0 +1,122 @@
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+from urllib import error
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import download_logs as dl  # noqa: E402
+
+BASE = dl.parse_time("2026-12-25 09:00:00")
+
+
+def make_logs(n, span_ms, identical=False):
+    """span_ms の範囲に n 件のログを作る。identical=True なら全件同じ内容にする。"""
+    logs = []
+    for i in range(n):
+        ts = BASE + (i * span_ms) // n
+        msg = "same message" if identical else f"log {i}"
+        logs.append({"timestamp": ts, "level": "INFO", "message": msg})
+    return logs
+
+
+def fake_api(logs, calls):
+    """本物の NRQL と同じ動き: SINCE 含む / UNTIL 含まない、新しい順に最大 5,000 件。"""
+    def fetch(a, b):
+        calls.append((a, b))
+        hit = [dict(r) for r in logs if a <= r["timestamp"] < b]
+        hit.sort(key=lambda r: r["timestamp"], reverse=True)
+        return hit[: dl.LIMIT]
+    return fetch
+
+
+class DownloadTest(unittest.TestCase):
+    def test_paging_over_5000_rows(self):
+        logs = make_logs(12345, 3600_000)
+        calls = []
+        rows = dl.download_logs(fake_api(logs, calls), BASE, BASE + 3600_000, log=lambda *_: None)
+        self.assertEqual(len(rows), 12345)
+        self.assertEqual(sorted(r["message"] for r in rows), sorted(r["message"] for r in logs))
+        self.assertGreater(len(calls), 1)
+
+    def test_identical_logs_are_kept(self):
+        logs = make_logs(6000, 1000, identical=True)
+        rows = dl.download_logs(fake_api(logs, []), BASE, BASE + 1000, log=lambda *_: None)
+        self.assertEqual(len(rows), 6000)
+
+    def test_exactly_5000_in_window(self):
+        logs = make_logs(5000, 60_000)
+        rows = dl.download_logs(fake_api(logs, []), BASE, BASE + 60_000, log=lambda *_: None)
+        self.assertEqual(len(rows), 5000)
+
+    def test_single_millisecond_overflow_raises(self):
+        logs = [{"timestamp": BASE, "message": "x"} for _ in range(5000)]
+        with self.assertRaises(dl.DownloadError):
+            dl.download_logs(fake_api(logs, []), BASE, BASE + 10, log=lambda *_: None)
+
+    def test_parse_time_defaults_to_jst(self):
+        self.assertEqual(dl.parse_time("2026-12-25 09:00:00"), dl.parse_time("2026-12-25T00:00:00Z"))
+        self.assertEqual(dl.parse_time("2026-12-25T09:00:00+09:00"), dl.parse_time("2026-12-25 09:00:00"))
+
+    def test_csv_output(self):
+        rows = [
+            {"timestamp": BASE + 5, "message": "b", "extra": "x"},
+            {"timestamp": BASE, "message": "a, \"quoted\""},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.csv")
+            dl.write_csv(rows, path)
+            with open(path, "rb") as f:
+                self.assertTrue(f.read(3) == b"\xef\xbb\xbf")
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                table = list(csv_reader(f))
+        self.assertEqual(table[0], ["timestamp_jst", "timestamp", "level", "message", "extra"])
+        self.assertEqual(table[1][3], 'a, "quoted"')
+        self.assertEqual(table[1][0], "2026-12-25 09:00:00.000")
+        self.assertEqual(table[2][4], "x")
+        self.assertEqual(table[1][2], "")
+
+
+def csv_reader(f):
+    import csv
+    return csv.reader(f)
+
+
+class _Resp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
+class FetchTest(unittest.TestCase):
+    def test_retry_on_503_then_success(self):
+        ok = _Resp(json.dumps({"data": {"actor": {"account": {"nrql": {"results": [{"timestamp": 1}]}}}}}).encode())
+        err = error.HTTPError("u", 503, "busy", {}, io.BytesIO(b""))
+        sleeps = []
+        with mock.patch.object(dl.request, "urlopen", side_effect=[err, ok]):
+            fetch = dl.make_fetcher("k", 1, dl.ENDPOINTS["jp"], sleep=sleeps.append)
+            self.assertEqual(fetch(0, 10), [{"timestamp": 1}])
+        self.assertEqual(sleeps, [1])
+
+    def test_graphql_error_raises(self):
+        resp = _Resp(json.dumps({"errors": [{"message": "NRQL Syntax Error"}]}).encode())
+        with mock.patch.object(dl.request, "urlopen", return_value=resp):
+            fetch = dl.make_fetcher("k", 1, dl.ENDPOINTS["us"])
+            with self.assertRaises(dl.DownloadError):
+                fetch(0, 10)
+
+    def test_nrql_contains_where_and_range(self):
+        resp = _Resp(json.dumps({"data": {"actor": {"account": {"nrql": {"results": []}}}}}).encode())
+        with mock.patch.object(dl.request, "urlopen", return_value=resp) as m:
+            dl.make_fetcher("k", 1, dl.ENDPOINTS["us"], "level = 'ERROR'")(100, 200)
+        sent = json.loads(m.call_args[0][0].data)
+        self.assertEqual(sent["variables"]["nrql"], "SELECT * FROM Log WHERE level = 'ERROR' SINCE 100 UNTIL 200 LIMIT 5000")
+
+
+if __name__ == "__main__":
+    unittest.main()

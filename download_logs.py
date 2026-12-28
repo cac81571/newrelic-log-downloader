@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""New Relic のログを NerdGraph API で 5,000 件を超えて取得し、CSV に保存する。
+
+標準ライブラリのみ使用（Python 3.9 以上）。
+API キーは環境変数 NEW_RELIC_API_KEY から読み込む。
+"""
+import argparse
+import csv
+import json
+import os
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from urllib import error, request
+
+LIMIT = 5000  # NRQL の 1 回あたりの最大件数
+JST = timezone(timedelta(hours=9))
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+ENDPOINTS = {
+    "us": "https://api.newrelic.com/graphql",
+    "eu": "https://api.eu.newrelic.com/graphql",
+    "jp": "https://api.jp.newrelic.com/graphql",
+}
+GQL = """
+query($accountId: Int!, $nrql: Nrql!) {
+  actor { account(id: $accountId) { nrql(query: $nrql) { results } } }
+}
+"""
+
+
+class DownloadError(Exception):
+    """取得を続けられないときのエラー。"""
+
+
+# ---------------------------------------------------------------- 時刻
+def to_epoch_ms(dt):
+    d = dt - EPOCH
+    return (d.days * 86400 + d.seconds) * 1000 + d.microseconds // 1000
+
+
+def parse_time(text):
+    """'2026-12-25 09:00:00' などを epoch ミリ秒にする。オフセットが無ければ JST とみなす。"""
+    s = str(text).strip().replace(" ", "T")
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        raise DownloadError(f"日時の形式が不正です: {text}")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=JST)
+    return to_epoch_ms(dt)
+
+
+def format_jst(ms):
+    dt = datetime.fromtimestamp(ms / 1000, JST)
+    return dt.strftime("%Y-%m-%d %H:%M:%S.") + f"{dt.microsecond // 1000:03d}"
+
+
+# ---------------------------------------------------------------- API 呼び出し
+def make_fetcher(api_key, account_id, endpoint, where="", retries=5, sleep=time.sleep):
+    """NRQL を実行して results を返す関数を作る。429/5xx/通信エラーは待って再試行する。"""
+
+    def fetch(start_ms, end_ms):
+        where_part = f"WHERE {where} " if where.strip() else ""
+        nrql = f"SELECT * FROM Log {where_part}SINCE {start_ms} UNTIL {end_ms} LIMIT {LIMIT}"
+        body = json.dumps({"query": GQL, "variables": {"accountId": account_id, "nrql": nrql}}).encode()
+        req = request.Request(
+            endpoint, data=body, method="POST",
+            headers={"API-Key": api_key, "Content-Type": "application/json"},
+        )
+        for attempt in range(retries + 1):
+            try:
+                with request.urlopen(req, timeout=60) as res:
+                    data = json.loads(res.read().decode("utf-8"))
+                break
+            except error.HTTPError as e:
+                if (e.code == 429 or e.code >= 500) and attempt < retries:
+                    wait = 2 ** attempt
+                    print(f"  HTTP {e.code}: {wait} 秒待って再試行します", file=sys.stderr)
+                    sleep(wait)
+                    continue
+                detail = e.read().decode("utf-8", "replace")[:500]
+                raise DownloadError(f"HTTP {e.code}: {detail}")
+            except (error.URLError, TimeoutError, ConnectionError) as e:
+                if attempt < retries:
+                    wait = 2 ** attempt
+                    print(f"  通信エラー ({e}): {wait} 秒待って再試行します", file=sys.stderr)
+                    sleep(wait)
+                    continue
+                raise DownloadError(f"通信エラー: {e}")
+
+        if data.get("errors"):
+            raise DownloadError("GraphQL エラー: " + json.dumps(data["errors"], ensure_ascii=False))
+        try:
+            results = data["data"]["actor"]["account"]["nrql"]["results"]
+        except (KeyError, TypeError):
+            raise DownloadError("応答の形式が想定と異なります: " + json.dumps(data, ensure_ascii=False)[:500])
+        return results or []
+
+    return fetch
+
+
+# ---------------------------------------------------------------- ページング（時間帯の分割）
+def download_logs(fetch, start_ms, end_ms, log=print):
+    """[start_ms, end_ms) のログを全件取得する。
+
+    5,000 件返ってきた時間帯は上限で切られた可能性があるので、半分に分けて取り直す。
+    SINCE は境界を含み UNTIL は含まないため、分割しても重複も抜けも起きない。
+    """
+    rows = []
+    stack = [(start_ms, end_ms)]  # 後ろから取り出すので、新しい側から処理される
+    calls = 0
+    while stack:
+        a, b = stack.pop()
+        batch = fetch(a, b)
+        calls += 1
+        if len(batch) < LIMIT:
+            rows.extend(batch)
+            log(f"  {format_jst(a)} ～ {format_jst(b)}: {len(batch)} 件（累計 {len(rows)} 件）")
+            continue
+        if b - a <= 1:
+            raise DownloadError(
+                f"{format_jst(a)} の 1 ミリ秒に {LIMIT} 件以上のログがあるため、全件取得できません。"
+                " --where で条件を絞ってください。"
+            )
+        mid = (a + b) // 2
+        stack.append((mid, b))
+        stack.append((a, mid))
+    log(f"API 呼び出し回数: {calls}")
+    return rows
+
+
+# ---------------------------------------------------------------- 出力
+def cell(value):
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return value
+
+
+def prepare_rows(rows):
+    rows = sorted(rows, key=lambda r: int(r["timestamp"]))
+    for r in rows:
+        r["timestamp_jst"] = format_jst(int(r["timestamp"]))
+    fields = ["timestamp_jst", "timestamp", "level", "message"]
+    for r in rows:
+        for k in r:
+            if k not in fields:
+                fields.append(k)
+    return rows, fields
+
+
+def write_csv(rows, path):
+    rows, fields = prepare_rows(rows)
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:  # BOM 付き UTF-8（Excel 用）
+        w = csv.DictWriter(f, fieldnames=fields, restval="")
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: cell(v) for k, v in r.items()})
+
+
+def write_jsonl(rows, path):
+    rows, _ = prepare_rows(rows)
+    with open(path, "w", encoding="utf-8") as f:
+        for r in rows:
+            ordered = {"timestamp_jst": r["timestamp_jst"], **r}
+            f.write(json.dumps(ordered, ensure_ascii=False) + "\n")
+
+
+# ---------------------------------------------------------------- コマンドライン
+def load_config(path):
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    allowed = {"account_id", "start", "end", "where", "region", "output", "format"}
+    unknown = set(cfg) - allowed
+    if unknown:
+        raise DownloadError(f"設定ファイルに不明な項目があります: {', '.join(sorted(unknown))}")
+    return cfg
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        description="New Relic のログを 5,000 件の上限を超えて取得し CSV に保存します。",
+        epilog="API キーは環境変数 NEW_RELIC_API_KEY に設定してください。コマンドラインの指定は設定ファイルより優先されます。",
+    )
+    p.add_argument("--config", help="設定ファイル（JSON）のパス")
+    p.add_argument("--account-id", type=int, help="New Relic のアカウント ID")
+    p.add_argument("--start", help="開始日時（含む）。例: '2026-12-25 09:00:00'（JST）")
+    p.add_argument("--end", help="終了日時（含まない）。例: '2026-12-25 10:00:00'（JST）")
+    p.add_argument("--where", help="NRQL の WHERE 条件。例: \"service_name = 'my-app'\"")
+    p.add_argument("--region", choices=sorted(ENDPOINTS), help="リージョン（既定: us）")
+    p.add_argument("--output", help="出力ファイル（既定: newrelic_logs.csv）")
+    p.add_argument("--format", choices=["csv", "jsonl"], help="出力形式（既定: csv）")
+    args = p.parse_args(argv)
+
+    cfg = load_config(args.config) if args.config else {}
+    for name in ("account_id", "start", "end", "where", "region", "output", "format"):
+        if getattr(args, name) is None:
+            setattr(args, name, cfg.get(name))
+    args.region = args.region or "us"
+    args.output = args.output or "newrelic_logs.csv"
+    args.format = args.format or "csv"
+    args.where = args.where or ""
+
+    missing = [n for n in ("account_id", "start", "end") if getattr(args, n) is None]
+    if missing:
+        p.error("次の指定が必要です: " + ", ".join("--" + n.replace("_", "-") for n in missing))
+    args.account_id = int(args.account_id)
+    return args
+
+
+def main(argv=None):
+    try:
+        args = parse_args(argv)
+        api_key = os.environ.get("NEW_RELIC_API_KEY", "").strip()
+        if not api_key:
+            raise DownloadError("環境変数 NEW_RELIC_API_KEY に User API キー（NRAK-...）を設定してください。")
+        start_ms, end_ms = parse_time(args.start), parse_time(args.end)
+        if start_ms >= end_ms:
+            raise DownloadError("開始日時は終了日時より前にしてください。")
+
+        print(f"取得期間: {format_jst(start_ms)} ～ {format_jst(end_ms)} (JST) / リージョン: {args.region}")
+        fetch = make_fetcher(api_key, args.account_id, ENDPOINTS[args.region], args.where)
+        rows = download_logs(fetch, start_ms, end_ms)
+
+        if args.format == "jsonl":
+            write_jsonl(rows, args.output)
+        else:
+            write_csv(rows, args.output)
+        print(f"完了: {len(rows)} 件を {args.output} に保存しました。")
+        return 0
+    except DownloadError as e:
+        print(f"エラー: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

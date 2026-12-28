@@ -1,0 +1,111 @@
+# newrelic-log-downloader
+
+New Relic のログを **NerdGraph API** で取得し、CSV（または JSON Lines）に保存する小さな Python ツールです。
+Logs UI のエクスポートや通常の NRQL は 1 回あたり最大 5,000 件ですが、このツールは時間帯を自動で分割して取得するため、**5,000 件を超えるログもまとめて保存**できます。Data Plus は不要です。
+
+## 必要なもの
+
+- Python 3.9 以上（追加ライブラリのインストールは不要です）
+- New Relic の **User API キー**（`NRAK-` で始まるキー）。ライセンスキー（ログ送信用）では使えません。
+
+## API キーの準備
+
+API キーは次の画面で作成できます（アカウントのリージョンに合わせて開いてください）。
+
+- US: https://one.newrelic.com/api-keys
+- EU: https://one.eu.newrelic.com/api-keys
+- JP: https://one.jp.newrelic.com/api-keys
+
+右上の **Create a key** から、Key type を **User** にして作成し、表示されたキーをコピーしてください。
+作成済みのキーは画面から全文をコピーできないため、見当たらない場合は新しく作成してください。
+
+### API キーを環境変数に設定する（Windows）
+
+PowerShell:
+
+```powershell
+$env:NEW_RELIC_API_KEY = "YOUR_NEW_RELIC_USER_API_KEY"
+```
+
+コマンドプロンプト:
+
+```bat
+set NEW_RELIC_API_KEY=YOUR_NEW_RELIC_USER_API_KEY
+```
+
+この設定はそのウィンドウを閉じると消えます。キーはスクリプトや設定ファイルには書かないでください。
+
+## 使い方
+
+### コマンドラインで指定する場合
+
+```powershell
+python download_logs.py --account-id 1234567 --start "2026-12-25 09:00:00" --end "2026-12-25 10:00:00" --where "service_name = 'my-app'" --output newrelic_logs.csv
+```
+
+### 設定ファイルで指定する場合
+
+`config.example.json` をコピーして `config.json` を作り、内容を書き換えます。
+
+```json
+{
+  "account_id": 1234567,
+  "start": "2026-12-25 09:00:00",
+  "end": "2026-12-25 10:00:00",
+  "where": "service_name = 'my-app'",
+  "region": "us",
+  "output": "newrelic_logs.csv",
+  "format": "csv"
+}
+```
+
+```powershell
+python download_logs.py --config config.json
+```
+
+コマンドラインで指定した項目は、設定ファイルの値より優先されます。
+
+```powershell
+python download_logs.py --config config.json --end "2026-12-25 11:00:00"
+```
+
+### オプション
+
+| オプション | 説明 |
+| --- | --- |
+| `--config` | 設定ファイル（JSON）のパス |
+| `--account-id` | New Relic のアカウント ID（必須） |
+| `--start` | 開始日時。**この時刻を含みます**（必須） |
+| `--end` | 終了日時。**この時刻は含みません**（必須） |
+| `--where` | NRQL の WHERE 条件（省略可）。例: `"level = 'ERROR' AND service_name = 'my-app'"` |
+| `--region` | `us`（既定）/ `eu` / `jp` |
+| `--output` | 出力ファイル（既定: `newrelic_logs.csv`） |
+| `--format` | `csv`（既定）/ `jsonl` |
+
+日時は `'2026-12-25 09:00:00'` や `'2026-12-25T09:00:00'` の形式で指定します。
+タイムゾーンを書かない場合は **JST（+09:00）** として扱います。`'2026-12-25T00:00:00Z'` のようにオフセットを付けることもできます。
+
+## 出力
+
+- CSV は **BOM 付き UTF-8** なので、Excel でそのまま開いても文字化けしません。
+- 時刻の昇順に並び、先頭の列は `timestamp_jst`（JST の日時、ミリ秒まで）です。
+- ログごとに項目が違う場合も、すべての項目が列として出力されます。
+- `--format jsonl` を指定すると、1 行 1 ログの JSON Lines 形式で保存します。
+
+## 仕組みと注意点
+
+- `SELECT * FROM Log [WHERE ...] SINCE 開始 UNTIL 終了 LIMIT 5000` を実行します。
+- 結果が 5,000 件だった時間帯は、上限で途中までしか返っていない可能性があるため、時間帯を半分に分けて取り直します。これを 5,000 件未満になるまで繰り返します。
+- NRQL は SINCE の時刻を含み、UNTIL の時刻を含まないため、分割しても重複や抜けは起きません。内容が同じログが複数あっても、重複として削除せずそのまま残します。
+- 1 ミリ秒の間に 5,000 件以上のログがある場合は、全件取得できないためエラーで停止します。その場合は `--where` で条件を絞ってください。
+- 429（リクエスト過多）や 5xx エラー、一時的な通信エラーのときは、待ち時間を延ばしながら最大 5 回まで再試行します。
+- GraphQL のエラー（NRQL の書き間違い、権限不足など）が返った場合は、内容を表示して終了します。
+- プロキシを使う環境では、環境変数 `HTTPS_PROXY` を設定してください。
+
+## テスト
+
+API を呼ばずに、模擬データで 5,000 件を超える取得などを確認します。
+
+```powershell
+python -m unittest discover -s tests -v
+```
