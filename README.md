@@ -19,28 +19,31 @@ API キーは次の画面で作成できます（アカウントのリージョ�
 右上の **Create a key** から、Key type を **User** にして作成し、表示されたキーをコピーしてください。
 作成済みのキーは画面から全文をコピーできないため、見当たらない場合は新しく作成してください。
 
-### API キーを環境変数に設定する（Windows）
+### API キーとアカウント ID を環境変数に設定する（Windows）
 
 PowerShell:
 
 ```powershell
 $env:NEW_RELIC_API_KEY = "YOUR_NEW_RELIC_USER_API_KEY"
+$env:NEW_RELIC_ACCOUNT_ID = "1234567"
 ```
 
 コマンドプロンプト:
 
 ```bat
 set NEW_RELIC_API_KEY=YOUR_NEW_RELIC_USER_API_KEY
+set NEW_RELIC_ACCOUNT_ID=1234567
 ```
 
 この設定はそのウィンドウを閉じると消えます。キーはスクリプトや設定ファイルには書かないでください。
+アカウント ID は、API キーの画面や New Relic のアカウント一覧で確認できる数値です。
 
 ## 使い方
 
 ### コマンドラインで指定する場合
 
 ```powershell
-python download_logs.py --account-id 1234567 --start "2026-12-25 09:00:00" --end "2026-12-25 10:00:00" --where "service_name = 'my-app'" --output newrelic_logs.csv
+python download_logs.py --start "2026-12-25 09:00:00" --end "2026-12-25 10:00:00" --where "service_name = 'my-app'" --output newrelic_logs.csv
 ```
 
 ### 設定ファイルで指定する場合
@@ -49,7 +52,6 @@ python download_logs.py --account-id 1234567 --start "2026-12-25 09:00:00" --end
 
 ```json
 {
-  "account_id": 1234567,
   "start": "2026-12-25 09:00:00",
   "end": "2026-12-25 10:00:00",
   "where": "service_name = 'my-app'",
@@ -82,7 +84,6 @@ python download_logs.py --end "2026-12-25 11:00:00"
 | オプション | 説明 |
 | --- | --- |
 | `--config` | 設定ファイル（JSON）のパス（省略時は `config.json` があれば読み込む） |
-| `--account-id` | New Relic のアカウント ID（必須） |
 | `--start` | 開始日時。**この時刻を含みます**（必須） |
 | `--end` | 終了日時。**この時刻は含みません**（必須） |
 | `--where` | NRQL の WHERE 条件（省略可）。例: `"level = 'ERROR' AND service_name = 'my-app'"` |

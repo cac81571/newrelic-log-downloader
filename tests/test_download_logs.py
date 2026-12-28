@@ -160,48 +160,62 @@ class ConfigTest(unittest.TestCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(tmp.name)
 
-    def write_config(self, name, account_id, **extra):
+    def write_config(self, name, where="level = 'INFO'", **extra):
         with open(name, "w", encoding="utf-8") as f:
-            json.dump({"account_id": account_id, "start": "2026-12-25 09:00:00",
+            json.dump({"where": where, "start": "2026-12-25 09:00:00",
                        "end": "2026-12-25 10:00:00", **extra}, f)
 
     def test_columns_from_config_and_cli(self):
-        self.write_config("config.json", 111, columns=["level", "message"])
+        self.write_config("config.json", columns=["level", "message"])
         self.assertEqual(dl.parse_args([]).columns, ["level", "message"])
         self.assertEqual(dl.parse_args(["--columns", "timestamp_jst, message"]).columns,
                          ["timestamp_jst", "message"])
 
     def test_columns_default_to_all(self):
-        self.write_config("config.json", 111)
+        self.write_config("config.json")
         self.assertIsNone(dl.parse_args([]).columns)
 
     def test_invalid_columns_raise(self):
         for bad in ("message", [], [1], [""]):
-            self.write_config("config.json", 111, columns=bad)
+            self.write_config("config.json", columns=bad)
             with self.assertRaises(dl.DownloadError):
                 dl.parse_args([])
 
     def test_default_config_is_loaded(self):
-        self.write_config("config.json", 111)
-        args = dl.parse_args([])
-        self.assertEqual(args.account_id, 111)
+        self.write_config("config.json", "a = 1")
+        self.assertEqual(dl.parse_args([]).where, "a = 1")
 
     def test_cli_overrides_default_config(self):
-        self.write_config("config.json", 111)
-        args = dl.parse_args(["--account-id", "222"])
-        self.assertEqual(args.account_id, 222)
+        self.write_config("config.json", "a = 1")
+        args = dl.parse_args(["--where", "b = 2"])
+        self.assertEqual(args.where, "b = 2")
         self.assertEqual(args.start, "2026-12-25 09:00:00")
 
     def test_explicit_config_replaces_default(self):
-        self.write_config("config.json", 111)
-        self.write_config("other.json", 333)
-        args = dl.parse_args(["--config", "other.json"])
-        self.assertEqual(args.account_id, 333)
+        self.write_config("config.json", "a = 1")
+        self.write_config("other.json", "c = 3")
+        self.assertEqual(dl.parse_args(["--config", "other.json"]).where, "c = 3")
 
     def test_missing_default_config_is_optional(self):
-        args = dl.parse_args(["--account-id", "444", "--start", "2026-12-25 09:00:00",
-                              "--end", "2026-12-25 10:00:00"])
-        self.assertEqual(args.account_id, 444)
+        args = dl.parse_args(["--start", "2026-12-25 09:00:00", "--end", "2026-12-25 10:00:00"])
+        self.assertEqual(args.start, "2026-12-25 09:00:00")
+
+    def test_account_id_in_config_is_rejected(self):
+        self.write_config("config.json", account_id=111)
+        with self.assertRaisesRegex(dl.DownloadError, "NEW_RELIC_ACCOUNT_ID"):
+            dl.parse_args([])
+
+
+class AccountIdTest(unittest.TestCase):
+    def test_account_id_from_env(self):
+        with mock.patch.dict(os.environ, {"NEW_RELIC_ACCOUNT_ID": " 1234567 "}):
+            self.assertEqual(dl.load_account_id(), 1234567)
+
+    def test_missing_or_invalid_account_id_raises(self):
+        for bad in ("", "abc", "-1"):
+            with mock.patch.dict(os.environ, {"NEW_RELIC_ACCOUNT_ID": bad}):
+                with self.assertRaises(dl.DownloadError):
+                    dl.load_account_id()
 
 
 if __name__ == "__main__":

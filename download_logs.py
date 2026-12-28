@@ -2,7 +2,7 @@
 """New Relic のログを NerdGraph API で 5,000 件を超えて取得し、CSV に保存する。
 
 標準ライブラリのみ使用（Python 3.9 以上）。
-API キーは環境変数 NEW_RELIC_API_KEY から読み込む。
+API キーは環境変数 NEW_RELIC_API_KEY、アカウント ID は NEW_RELIC_ACCOUNT_ID から読み込む。
 """
 import argparse
 import csv
@@ -185,7 +185,9 @@ DEFAULT_CONFIG = "config.json"
 def load_config(path):
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
-    allowed = {"account_id", "start", "end", "where", "region", "output", "format", "columns"}
+    if "account_id" in cfg:
+        raise DownloadError("account_id は設定ファイルから削除し、環境変数 NEW_RELIC_ACCOUNT_ID に設定してください。")
+    allowed = {"start", "end", "where", "region", "output", "format", "columns"}
     unknown = set(cfg) - allowed
     if unknown:
         raise DownloadError(f"設定ファイルに不明な項目があります: {', '.join(sorted(unknown))}")
@@ -195,10 +197,10 @@ def load_config(path):
 def parse_args(argv):
     p = argparse.ArgumentParser(
         description="New Relic のログを 5,000 件の上限を超えて取得し CSV に保存します。",
-        epilog="API キーは環境変数 NEW_RELIC_API_KEY に設定してください。コマンドラインの指定は設定ファイルより優先されます。",
+        epilog="API キーは環境変数 NEW_RELIC_API_KEY、アカウント ID は NEW_RELIC_ACCOUNT_ID に設定してください。"
+               "コマンドラインの指定は設定ファイルより優先されます。",
     )
     p.add_argument("--config", help=f"設定ファイル（JSON）のパス（省略時は {DEFAULT_CONFIG} があれば読み込む）")
-    p.add_argument("--account-id", type=int, help="New Relic のアカウント ID")
     p.add_argument("--start", help="開始日時（含む）。例: '2026-12-25 09:00:00'（JST）")
     p.add_argument("--end", help="終了日時（含まない）。例: '2026-12-25 10:00:00'（JST）")
     p.add_argument("--where", help="NRQL の WHERE 条件。例: \"service_name = 'my-app'\"")
@@ -212,7 +214,7 @@ def parse_args(argv):
     if config_path is None and os.path.isfile(DEFAULT_CONFIG):
         config_path = DEFAULT_CONFIG
     cfg = load_config(config_path) if config_path else {}
-    for name in ("account_id", "start", "end", "where", "region", "output", "format"):
+    for name in ("start", "end", "where", "region", "output", "format"):
         if getattr(args, name) is None:
             setattr(args, name, cfg.get(name))
     args.region = args.region or "us"
@@ -229,11 +231,19 @@ def parse_args(argv):
             raise DownloadError('columns は列名のリストで指定してください。例: ["timestamp_jst", "level", "message"]')
         args.columns = list(dict.fromkeys(c.strip() for c in cols))
 
-    missing = [n for n in ("account_id", "start", "end") if getattr(args, n) is None]
+    missing = [n for n in ("start", "end") if getattr(args, n) is None]
     if missing:
-        p.error("次の指定が必要です: " + ", ".join("--" + n.replace("_", "-") for n in missing))
-    args.account_id = int(args.account_id)
+        p.error("次の指定が必要です: " + ", ".join("--" + n for n in missing))
     return args
+
+
+def load_account_id():
+    value = os.environ.get("NEW_RELIC_ACCOUNT_ID", "").strip()
+    if not value:
+        raise DownloadError("環境変数 NEW_RELIC_ACCOUNT_ID に New Relic のアカウント ID を設定してください。")
+    if not (value.isascii() and value.isdigit()):
+        raise DownloadError(f"環境変数 NEW_RELIC_ACCOUNT_ID は数値で指定してください: {value}")
+    return int(value)
 
 
 def log(message):
@@ -246,14 +256,15 @@ def main(argv=None):
         api_key = os.environ.get("NEW_RELIC_API_KEY", "").strip()
         if not api_key:
             raise DownloadError("環境変数 NEW_RELIC_API_KEY に User API キー（NRAK-...）を設定してください。")
+        account_id = load_account_id()
         start_ms, end_ms = parse_time(args.start), parse_time(args.end)
         if start_ms >= end_ms:
             raise DownloadError("開始日時は終了日時より前にしてください。")
 
         endpoint = ENDPOINTS[args.region]
         print(f"取得期間: {format_jst(start_ms)} ～ {format_jst(end_ms)} (JST) / リージョン: {args.region}")
-        log(f"API: {endpoint} / アカウント ID: {args.account_id}")
-        fetch = make_fetcher(api_key, args.account_id, endpoint, args.where, log=log)
+        log(f"API: {endpoint} / アカウント ID: {account_id}")
+        fetch = make_fetcher(api_key, account_id, endpoint, args.where, log=log)
         rows = download_logs(fetch, start_ms, end_ms, log=log)
         log(f"{args.output} に書き込み中...")
 
